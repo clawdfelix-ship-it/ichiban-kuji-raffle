@@ -1525,6 +1525,70 @@ app.patch('/api/admin/raffles/:id', requireAdmin, async (req, res) => {
   }
 });
 
+// ===== Internal Admin Overview (read-only, for control-center BFF) =====
+const CC_SITE_SLUG = 'ichiban-raffle';
+
+function isCcServiceTokenValid(provided) {
+  const expected = process.env.CC_SERVICE_TOKEN;
+  if (!expected || typeof provided !== 'string') return false;
+  const expectedBytes = Buffer.from(expected, 'utf8');
+  const providedBytes = Buffer.from(provided, 'utf8');
+  if (expectedBytes.length !== providedBytes.length) return false;
+  return crypto.timingSafeEqual(expectedBytes, providedBytes);
+}
+
+app.get('/api/internal/admin/overview', async (req, res) => {
+  if (!isCcServiceTokenValid(req.get('x-cc-service-token'))) {
+    return res.status(401).json({ error: 'unauthorized' });
+  }
+
+  try {
+    const [drawsToday, activeRaffles, prizesRemaining, codesUnused, boxesRemaining] = await Promise.all([
+      dbQuery('SELECT COUNT(*)::INTEGER AS count FROM entries WHERE drawn_at >= CURRENT_DATE'),
+      dbQuery("SELECT COUNT(*)::INTEGER AS count FROM raffles WHERE status = 'active'"),
+      dbQuery('SELECT COALESCE(SUM(remaining_count), 0)::INTEGER AS total FROM prizes'),
+      dbQuery('SELECT COUNT(*)::INTEGER AS count FROM verification_codes WHERE used = false'),
+      dbQuery("SELECT COALESCE(SUM(remaining_boxes), 0)::INTEGER AS total FROM raffles WHERE status = 'active'")
+    ]);
+
+    const [pendingRedemptions, nearCompletion] = await Promise.all([
+      dbQuery('SELECT COUNT(*)::INTEGER AS count FROM entries WHERE redeemed_at IS NULL'),
+      dbQuery("SELECT COUNT(*)::INTEGER AS count FROM raffles WHERE status = 'active' AND remaining_boxes <= 10")
+    ]);
+
+    res.status(200).json({
+      slug: CC_SITE_SLUG,
+      generatedAt: new Date().toISOString(),
+      metrics: [
+        { key: 'draws_today', label: '今日抽獎次數', value: drawsToday.rows[0]?.count ?? 0 },
+        { key: 'active_raffles', label: '進行中活動', value: activeRaffles.rows[0]?.count ?? 0 },
+        { key: 'prizes_remaining', label: '剩餘獎項', value: prizesRemaining.rows[0]?.total ?? 0 },
+        { key: 'codes_unused', label: '未使用驗證碼', value: codesUnused.rows[0]?.count ?? 0 },
+        { key: 'boxes_remaining', label: '活動剩餘盒數', value: boxesRemaining.rows[0]?.total ?? 0 }
+      ],
+      pending: [
+        {
+          id: 'pending_redemptions',
+          title: '待領取獎品',
+          count: pendingRedemptions.rows[0]?.count ?? 0,
+          severity: 'warning',
+          href: '/admin'
+        },
+        {
+          id: 'near_completion',
+          title: '即將完結活動',
+          count: nearCompletion.rows[0]?.count ?? 0,
+          severity: 'info',
+          href: '/admin'
+        }
+      ]
+    });
+  } catch (err) {
+    console.error('admin overview failed', err);
+    res.status(500).json({ error: 'overview_failed' });
+  }
+});
+
 // For local development
 if (!isVercel) {
   app.listen(port, () => {
